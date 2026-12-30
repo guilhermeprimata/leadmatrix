@@ -1,0 +1,12 @@
+{
+  "what": "LEADMATRIX (FM-1_752) \u2014 Fast, punchy, dynamic solo & melodic hook generator for M-VAVE FM-1: Dual-Oscillator PolyBLEP/Hard-Sync/Cross-FM engine, 24dB ZDF Ladder contour, delayed vibrato & auto-glide, A-A'-B-Turnaround motif intelligence, 4+4 progressive mutators, 27-key CHOP FX, 32 Flash slots, and Cyber-Fox UI.",
+  "kinds": [
+    "synth",
+    "lead",
+    "sequencer"
+  ],
+  "play": "https://audiotech.projetoprimata.com/leadmatrix/",
+  "image": "docs/card.png",
+  "color": "#FF2A85",
+  "verify": "hub-pending"
+}

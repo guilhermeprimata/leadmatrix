@@ -1,0 +1,830 @@
+/* LEADMATRIX v2.0.0 - ACID NEON UI Screens, Animations, Control System & 41-LED Matrix */
+#include "lmx/ui.h"
+#include <stdio.h>
+#include <string.h>
+
+static const char *const k_page_names[PG_COUNT] = {
+    "GLOBAL", "ENVELOPE", "ASPECT", "PATTERN", "AUDIO"
+};
+static const uint16_t k_page_cols[PG_COUNT] = {
+    AN_CYN, AN_GRN, AN_YEL, AN_MAG, AN_ORG
+};
+static const char *const k_len_names[4] = { "8 STP", "16STP", "32STP", "64STP" };
+static const char *const k_note_names[12] = {
+    "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"
+};
+
+static const lmx_acid_param_t k_page_map[PG_COUNT][4] = {
+    { AP_BPM,     AP_SWING,   AP_LENGTH, AP_COMPLEXITY }, /* GLOBAL */
+    { AP_ENV_A,   AP_ENV_D,   AP_ENV_S,  AP_ENV_R      }, /* ENVELOPE */
+    { AP_WAVE,    AP_CONTOUR, AP_WARM,   AP_SATUR      }, /* ASPECT */
+    { AP_DENSITY, AP_RANGE,   AP_SLIDE,  AP_CHAOS      }, /* PATTERN */
+    { AP_COMP,    AP_DIST,    AP_REVERB, AP_DELAY      }  /* AUDIO */
+};
+
+static void fmt_slot(char *dst, uint8_t s)
+{
+    s %= LMX_SLOTS;
+    dst[0] = (char)('A' + (s / 8u));
+    dst[1] = (char)('1' + (s % 8u));
+    dst[2] = '\0';
+}
+
+static void fmt_val(const lmx_track_t *t, lmx_acid_param_t p, char *buf, size_t cap)
+{
+    int v = (int)t->p[p];
+    switch (p) {
+    case AP_BPM:    snprintf(buf, cap, "%d", v); break;
+    case AP_SWING:  snprintf(buf, cap, "%d%%", v); break;
+    case AP_LENGTH: snprintf(buf, cap, "%s", k_len_names[lmx_clampi(v, 0, 3)]); break;
+    case AP_RANGE:  snprintf(buf, cap, "%d OCT", v); break;
+    case AP_WAVE:
+        if (v < 15)      snprintf(buf, cap, "SAW");
+        else if (v > 85) snprintf(buf, cap, "SQR");
+        else             snprintf(buf, cap, "M:%d", v);
+        break;
+    case AP_TUNE:   snprintf(buf, cap, "%+dST", v); break;
+    case AP_COMP: case AP_DIST: case AP_REVERB: case AP_DELAY:
+        if (v == 0) snprintf(buf, cap, "OFF");
+        else        snprintf(buf, cap, "%d%%", v);
+        break;
+    default: snprintf(buf, cap, "%d%%", v); break;
+    }
+}
+
+static uint8_t param_pct(const lmx_track_t *t, lmx_acid_param_t p)
+{
+    int lo = lmx_param_info[p].min, hi = lmx_param_info[p].max;
+    int span = hi - lo;
+    if (span <= 0) return 0u;
+    int v = lmx_clampi((int)t->p[p], lo, hi);
+    return (uint8_t)(((v - lo) * 100) / span);
+}
+
+static void adj_param(lmx_engine_t *eng, lmx_acid_param_t p, int16_t d)
+{
+    int lo = lmx_param_info[p].min, hi = lmx_param_info[p].max;
+    int span = hi - lo;
+    int step = (p == AP_BPM || span <= 30) ? 1 : 2;
+    int nv = lmx_clampi((int)eng->live.p[p] + (int)d * step, lo, hi);
+    eng->live.p[p] = (int16_t)nv;
+    eng->dirty_gen++;
+}
+
+static uint32_t next_seed(lmx_ui_t *ui, const lmx_engine_t *eng)
+{
+    return (ui->anim_ms * 2654435761u) ^ ((uint32_t)eng->step << 20) ^ eng->dirty_gen ^ 0x303ACED1u;
+}
+
+void lmx_ui_init(lmx_ui_t *ui, uint16_t *fb)
+{
+    if (!ui) return;
+    memset(ui, 0, sizeof(*ui));
+    lmx_gfx_init(&ui->gfx, fb);
+    ui->screen = LMX_SCR_SPLASH;
+    ui->return_screen = LMX_SCR_PARAMS;
+    ui->needs_redraw = true;
+}
+
+void lmx_ui_toast(lmx_ui_t *ui, const char *msg)
+{
+    if (!ui || !msg) return;
+    snprintf(ui->toast, sizeof(ui->toast), "%s", msg);
+    ui->toast_ms = 1200u;
+    ui->needs_redraw = true;
+}
+
+static void trigger_fxanim(lmx_ui_t *ui, lmx_fxanim_t kind, uint8_t level)
+{
+    ui->fxanim = kind;
+    ui->fxanim_level = level;
+    ui->fxanim_ms = 580u;
+    ui->needs_redraw = true;
+}
+
+static void open_screen(lmx_ui_t *ui, lmx_screen_t s)
+{
+    if (ui->screen != s) {
+        if (s == LMX_SCR_SLOTS || s == LMX_SCR_HELP) ui->return_screen = ui->screen;
+        ui->screen = s;
+    }
+    ui->needs_redraw = true;
+}
+
+void lmx_ui_service(lmx_ui_t *ui, lmx_engine_t *eng, uint32_t dt_ms)
+{
+    if (!ui || !eng) return;
+    ui->anim_ms += dt_ms;
+    ui->idle_ms += dt_ms;
+
+    if (ui->screen == LMX_SCR_SPLASH) {
+        ui->splash_ms += dt_ms;
+        ui->needs_redraw = true;
+        if (ui->splash_ms >= 1350u) {
+            ui->screen = eng->playing ? LMX_SCR_PLAY : LMX_SCR_PARAMS;
+            ui->needs_redraw = true;
+        }
+    }
+
+    if (ui->toast_ms > 0u) {
+        ui->toast_ms = (dt_ms >= ui->toast_ms) ? 0u : (uint16_t)(ui->toast_ms - dt_ms);
+        if (ui->toast_ms == 0u) ui->needs_redraw = true;
+    }
+    if (ui->fxanim_ms > 0u) {
+        ui->fxanim_ms = (dt_ms >= ui->fxanim_ms) ? 0u : (uint16_t)(ui->fxanim_ms - dt_ms);
+        if (ui->fxanim_ms == 0u) ui->fxanim = LMX_FXANIM_NONE;
+        ui->needs_redraw = true;
+    }
+    if (ui->beat1_flash_ms > 0u) {
+        ui->beat1_flash_ms = (dt_ms >= ui->beat1_flash_ms) ? 0u : (uint16_t)(ui->beat1_flash_ms - dt_ms);
+        ui->needs_redraw = true;
+    }
+    if (ui->save_led_ms > 0u) {
+        ui->save_led_ms = (dt_ms >= ui->save_led_ms) ? 0u : (uint16_t)(ui->save_led_ms - dt_ms);
+    }
+
+    /* Hold triggers */
+    for (uint16_t b = 0u; b < LMX_BTN_COUNT; ++b) {
+        if (!ui->btn_down[b] || ui->btn_hold_fired[b]) continue;
+        ui->btn_hold_ms[b] = (uint16_t)(ui->btn_hold_ms[b] + dt_ms);
+
+        if (b == LMX_BTN_REC && ui->btn_hold_ms[b] >= 700u) {
+            ui->btn_hold_fired[b] = true;
+            (void)lmx_engine_post_gen(eng, LMX_CMD_GEN_FULL, 1u, next_seed(ui, eng));
+            trigger_fxanim(ui, LMX_FXANIM_SLOTMACH, 4u);
+            lmx_ui_toast(ui, "JACKPOT! FULL RANDOM TRACK");
+        } else if (b == LMX_BTN_GLO && ui->btn_hold_ms[b] >= 700u) {
+            ui->btn_hold_fired[b] = true;
+            (void)lmx_engine_post_gen(eng, LMX_CMD_GEN_MELODY, 0u, next_seed(ui, eng));
+            trigger_fxanim(ui, LMX_FXANIM_NOTES, 4u);
+            lmx_ui_toast(ui, "NEW NOTES (SAME RHYTHM)");
+        } else if (b == LMX_BTN_SAVE && ui->btn_hold_ms[b] >= 700u) {
+            ui->btn_hold_fired[b] = true;
+            ui->slot_cursor = eng->bank.active_slot;
+            ui->slot_mode_load = false;
+            ui->slot_confirm_overwrite = false;
+            open_screen(ui, LMX_SCR_SLOTS);
+            lmx_ui_toast(ui, "SELECT SLOT  OCT+:OK");
+        } else if (b == LMX_BTN_PLAY && ui->btn_hold_ms[b] >= 750u) {
+            ui->btn_hold_fired[b] = true;
+            uint8_t nm = eng->bank.speaker_mode ? 0u : 1u;
+            (void)lmx_engine_post_speaker(eng, nm);
+            lmx_ui_toast(ui, nm ? "OUT: LINE / PHONES" : "OUT: FM1 SPEAKER");
+        }
+    }
+
+    /* Screensaver after 30s idle while stopped */
+    if (!eng->playing && ui->screen == LMX_SCR_PARAMS && ui->idle_ms >= 30000u) {
+        ui->screen = LMX_SCR_SCREENSAVER;
+        ui->needs_redraw = true;
+    }
+
+    /* Step pulse & Play screen continuous refresh */
+    if (eng->step != ui->last_step || eng->playing != ui->last_playing) {
+        if (eng->playing && (eng->step % 16u) == 0u && eng->step != ui->last_step) {
+            ui->beat1_flash_ms = 110u;
+        }
+        ui->last_step = eng->step;
+        ui->last_playing = eng->playing;
+        ui->needs_redraw = true;
+    }
+    if (ui->screen == LMX_SCR_PLAY || ui->screen == LMX_SCR_SCREENSAVER || ui->screen == LMX_SCR_HELP) {
+        ui->needs_redraw = true;
+    }
+}
+
+void lmx_ui_on_button(lmx_ui_t *ui, lmx_engine_t *eng, uint16_t btn_id, bool pressed)
+{
+    if (!ui || !eng || btn_id >= LMX_BTN_COUNT) return;
+    ui->idle_ms = 0u;
+    if (ui->screen == LMX_SCR_SPLASH && pressed) {
+        ui->screen = eng->playing ? LMX_SCR_PLAY : LMX_SCR_PARAMS;
+        ui->needs_redraw = true;
+    }
+    if (ui->screen == LMX_SCR_SCREENSAVER && pressed) {
+        ui->screen = eng->playing ? LMX_SCR_PLAY : LMX_SCR_PARAMS;
+        ui->needs_redraw = true;
+        return;
+    }
+
+    if (pressed) {
+        ui->btn_down[btn_id] = true;
+        ui->btn_hold_ms[btn_id] = 0u;
+        ui->btn_hold_fired[btn_id] = false;
+
+        /* Slot dialog OCT+ = Confirm, OCT- = Cancel */
+        if (ui->screen == LMX_SCR_SLOTS) {
+            if (btn_id == LMX_BTN_OCT_PLUS) {
+                uint8_t s = ui->slot_cursor % LMX_SLOTS;
+                if (ui->slot_mode_load) {
+                    if (eng->bank.slots[s].used) {
+                        (void)lmx_engine_post_load_slot(eng, s);
+                        char sb[4], msg[24]; fmt_slot(sb, s);
+                        snprintf(msg, sizeof(msg), "LOADED %s!", sb);
+                        lmx_ui_toast(ui, msg);
+                        ui->screen = eng->playing ? LMX_SCR_PLAY : LMX_SCR_PARAMS;
+                    } else {
+                        lmx_ui_toast(ui, "SLOT IS EMPTY");
+                    }
+                } else {
+                    if (eng->bank.slots[s].used && !ui->slot_confirm_overwrite) {
+                        ui->slot_confirm_overwrite = true;
+                        char sb[4], msg[26]; fmt_slot(sb, s);
+                        snprintf(msg, sizeof(msg), "OVERWRITE %s? OCT+ YES", sb);
+                        lmx_ui_toast(ui, msg);
+                    } else {
+                        lmx_engine_save_to_slot(eng, s);
+                        ui->flash_save_req = true;
+                        ui->save_led_ms = 650u;
+                        trigger_fxanim(ui, LMX_FXANIM_TAPESAVE, 1u);
+                        char sb[4], msg[24]; fmt_slot(sb, s);
+                        snprintf(msg, sizeof(msg), "SAVED TO %s!", sb);
+                        lmx_ui_toast(ui, msg);
+                        ui->screen = eng->playing ? LMX_SCR_PLAY : LMX_SCR_PARAMS;
+                    }
+                }
+                ui->needs_redraw = true;
+                return;
+            }
+            if (btn_id == LMX_BTN_OCT_MINUS) {
+                ui->screen = (ui->return_screen == LMX_SCR_SLOTS)
+                             ? (eng->playing ? LMX_SCR_PLAY : LMX_SCR_PARAMS) : ui->return_screen;
+                lmx_ui_toast(ui, "CANCELLED");
+                ui->needs_redraw = true;
+                return;
+            }
+        }
+
+        /* OCT+ = PLAY (or return to PLAY Sun screen if already playing on Params), OCT- = STOP immediately on press */
+        if (btn_id == LMX_BTN_OCT_PLUS) {
+            (void)lmx_engine_post_play(eng, true);
+            if (ui->screen != LMX_SCR_HELP && ui->screen != LMX_SCR_SLOTS) ui->screen = LMX_SCR_PLAY;
+            ui->needs_redraw = true;
+        } else if (btn_id == LMX_BTN_OCT_MINUS) {
+            (void)lmx_engine_post_play(eng, false);
+            if (ui->screen == LMX_SCR_PLAY) ui->screen = LMX_SCR_PARAMS;
+            ui->needs_redraw = true;
+        }
+        return;
+    }
+
+    /* Released: run tap action unless hold already fired */
+    bool held = ui->btn_hold_fired[btn_id];
+    ui->btn_down[btn_id] = false;
+    ui->btn_hold_ms[btn_id] = 0u;
+    ui->btn_hold_fired[btn_id] = false;
+    if (held) return;
+
+    switch (btn_id) {
+    case LMX_BTN_REC:
+        (void)lmx_engine_post_gen(eng, LMX_CMD_GEN_FULL, 0u, next_seed(ui, eng));
+        trigger_fxanim(ui, LMX_FXANIM_DICE, 1u);
+        lmx_ui_toast(ui, "NEW LEAD HOOK!");
+        break;
+    case LMX_BTN_GLO:
+        (void)lmx_engine_post_gen(eng, LMX_CMD_GEN_RHYTHM, 0u, next_seed(ui, eng));
+        trigger_fxanim(ui, LMX_FXANIM_DRUM, 1u);
+        lmx_ui_toast(ui, "NEW RHYTHM (SAME NOTES)");
+        break;
+
+    /* 4 Melody Alterers (Weak -> Strong) */
+    case LMX_BTN_FX:  case LMX_BTN_SEL: case LMX_BTN_ENV: case LMX_BTN_LFO: {
+        uint8_t lvl = (uint8_t)(btn_id - LMX_BTN_FX + 1u);
+        (void)lmx_engine_post_gen(eng, LMX_CMD_ALTER_MELODY, lvl, next_seed(ui, eng));
+        trigger_fxanim(ui, LMX_FXANIM_ALTER_M, lvl);
+        char msg[24]; snprintf(msg, sizeof(msg), "MELODY MUTATE LVL %u", (unsigned)lvl);
+        lmx_ui_toast(ui, msg);
+        break;
+    }
+
+    /* 4 Rhythm Alterers (Weak -> Strong); on SLOTS screen SAVE tap toggles SAVE/LOAD */
+    case LMX_BTN_SAVE:
+        if (ui->screen == LMX_SCR_SLOTS) {
+            ui->slot_mode_load = !ui->slot_mode_load;
+            ui->slot_confirm_overwrite = false;
+            lmx_ui_toast(ui, ui->slot_mode_load ? "MODE: LOAD SLOT" : "MODE: SAVE SLOT");
+            break;
+        }
+        /* FALLTHROUGH */
+    case LMX_BTN_HOME: case LMX_BTN_ARP: case LMX_BTN_SEQ: {
+        uint8_t lvl = (btn_id == LMX_BTN_HOME) ? 1u : (uint8_t)(btn_id - LMX_BTN_HOME + 1u);
+        (void)lmx_engine_post_gen(eng, LMX_CMD_ALTER_RHYTHM, lvl, next_seed(ui, eng));
+        trigger_fxanim(ui, LMX_FXANIM_ALTER_R, lvl);
+        char msg[24]; snprintf(msg, sizeof(msg), "RHYTHM MUTATE LVL %u", (unsigned)lvl);
+        lmx_ui_toast(ui, msg);
+        break;
+    }
+
+    case LMX_BTN_EDIT:
+        if (ui->screen == LMX_SCR_HELP) {
+            ui->screen = (ui->return_screen == LMX_SCR_HELP)
+                         ? (eng->playing ? LMX_SCR_PLAY : LMX_SCR_PARAMS) : ui->return_screen;
+        } else {
+            ui->help_page = 0u;
+            open_screen(ui, LMX_SCR_HELP);
+        }
+        ui->needs_redraw = true;
+        break;
+
+    case LMX_BTN_PLAY:
+        (void)lmx_engine_post_undo(eng);
+        lmx_ui_toast(ui, eng->undo_count > 0u ? "UNDO!" : "NOTHING TO UNDO");
+        break;
+
+    default:
+        break;
+    }
+}
+
+void lmx_ui_on_key(lmx_ui_t *ui, lmx_engine_t *eng, uint16_t key_id, bool pressed)
+{
+    if (!ui || !eng || key_id >= 27u) return;
+    ui->idle_ms = 0u;
+    if (ui->screen == LMX_SCR_SPLASH || ui->screen == LMX_SCR_SCREENSAVER) {
+        ui->screen = eng->playing ? LMX_SCR_PLAY : LMX_SCR_PARAMS;
+    }
+
+    if (pressed) eng->key_mask |= (1u << key_id);
+    else         eng->key_mask &= ~(1u << key_id);
+
+    /* Resolve active white and black CHOP keys (highest index held) */
+    uint8_t w = 255u, b = 255u;
+    for (uint16_t k = 0u; k < 27u; ++k) {
+        if (!(eng->key_mask & (1u << k))) continue;
+        int8_t wi = lmx_key_to_white_idx(k);
+        int8_t bi = lmx_key_to_black_idx(k);
+        if (wi >= 0) w = (uint8_t)wi;
+        if (bi >= 0) b = (uint8_t)bi;
+    }
+    eng->chop_white = w;
+    eng->chop_black = b;
+    (void)lmx_engine_post_chop_keys(eng, eng->key_mask, w, b);
+    ui->needs_redraw = true;
+}
+
+void lmx_ui_on_encoder(lmx_ui_t *ui, lmx_engine_t *eng, uint16_t enc_id, int16_t delta)
+{
+    if (!ui || !eng || delta == 0) return;
+    ui->idle_ms = 0u;
+    if (ui->screen == LMX_SCR_SPLASH || ui->screen == LMX_SCR_SCREENSAVER) {
+        ui->screen = eng->playing ? LMX_SCR_PLAY : LMX_SCR_PARAMS;
+    }
+
+    if (enc_id == LMX_ENC_SELECT) {
+        if (ui->screen == LMX_SCR_SLOTS) {
+            int step = delta % (int)LMX_SLOTS;
+            ui->slot_cursor = (uint8_t)((ui->slot_cursor + LMX_SLOTS + step) % LMX_SLOTS);
+            ui->slot_confirm_overwrite = false;
+        } else if (ui->screen == LMX_SCR_HELP) {
+            int step = delta % 3;
+            ui->help_page = (uint8_t)((ui->help_page + 3 + step) % 3);
+        } else if (eng->playing) {
+            /* While playing, SELECT cycles seamlessly: PLAY <-> GLOBAL <-> ENV <-> ASPECT <-> PATTERN <-> AUDIO */
+            int total = (int)PG_COUNT + 1;
+            int idx = (ui->screen == LMX_SCR_PLAY) ? 0 : (1 + (int)(ui->param_page % PG_COUNT));
+            int nxt = (idx + total + (delta % total)) % total;
+            if (nxt == 0) {
+                ui->screen = LMX_SCR_PLAY;
+            } else {
+                ui->param_page = (lmx_param_page_t)(nxt - 1);
+                ui->screen = LMX_SCR_PARAMS;
+            }
+        } else {
+            int step = delta % (int)PG_COUNT;
+            ui->param_page = (lmx_param_page_t)((ui->param_page + PG_COUNT + step) % PG_COUNT);
+            ui->screen = LMX_SCR_PARAMS;
+        }
+        ui->needs_redraw = true;
+        return;
+    }
+
+    /* Dedicated TB-303 Top Encoders (always active!) */
+    if (enc_id == LMX_ENC_PRESETS) {
+        adj_param(eng, AP_TUNE, delta);
+        ui->needs_redraw = true;
+        return;
+    }
+    if (enc_id == LMX_ENC_ALGORITHM) {
+        adj_param(eng, AP_ACCENT, delta);
+        ui->needs_redraw = true;
+        return;
+    }
+
+    /* K1..K4 */
+    if (enc_id < 4u) {
+        /* When stopped OR when viewing a Parameter Edit screen (even during Play!), K1..K4 edit page params!
+         * When on PLAY Sun screen without EDIT held, K1..K4 control the TB-303 filter knobs! */
+        bool on_param_scr = (ui->screen == LMX_SCR_PARAMS || ui->screen == LMX_SCR_SLOTS || ui->screen == LMX_SCR_HELP);
+        bool page_mode = on_param_scr ? !ui->btn_down[LMX_BTN_EDIT] : ui->btn_down[LMX_BTN_EDIT];
+        if (page_mode) {
+            lmx_acid_param_t p = k_page_map[ui->param_page % PG_COUNT][enc_id];
+            adj_param(eng, p, delta);
+            if (p == AP_BPM) lmx_engine_sync_hardware(eng);
+        } else {
+            static const lmx_acid_param_t play_map[4] = { AP_CUTOFF, AP_RESO, AP_ENVMOD, AP_DECAY };
+            adj_param(eng, play_map[enc_id], delta);
+        }
+        ui->needs_redraw = true;
+    }
+}
+
+/* ==================== ACID NEON RENDERERS (240x240 RGB565) ==================== */
+
+static void draw_header(lmx_gfx_t *g, const lmx_engine_t *eng, const char *title, uint16_t col)
+{
+    lmx_gfx_fill_rect(g, 0u, 0u, LMX_UI_W, 18u, AN_PANEL2);
+    lmx_gfx_fill_rect(g, 0u, 18u, LMX_UI_W, 2u, col);
+    lmx_gfx_draw_text(g, 6u, 5u, title, col, AN_TRANSP, 1u);
+
+    char r[20];
+    snprintf(r, sizeof(r), "%s %s%3d", lmx_scale_name(eng->live.scale),
+             k_note_names[eng->live.root % 12u], (int)eng->live.p[AP_BPM]);
+    lmx_gfx_draw_text(g, 134u, 5u, r, AN_WHT, AN_TRANSP, 1u);
+}
+
+static void draw_footer_or_toast(lmx_ui_t *ui, const lmx_engine_t *eng)
+{
+    lmx_gfx_t *g = &ui->gfx;
+    if (eng->chop_white < 16u || eng->chop_black < 11u) {
+        /* Bold CHOP FX banner */
+        uint16_t bg = ((ui->anim_ms / 80u) & 1u) ? AN_ORG : AN_MAG;
+        lmx_gfx_fill_rect(g, 0u, 214u, LMX_UI_W, 26u, bg);
+        char msg[32];
+        const char *wn = (eng->chop_white < 16u) ? lmx_chop_white_name(eng->chop_white) : "";
+        const char *bn = (eng->chop_black < 11u) ? lmx_chop_black_name(eng->chop_black) : "";
+        snprintf(msg, sizeof(msg), "CHOP: %s %s", wn, bn);
+        lmx_gfx_draw_text(g, 8u, 222u, msg, AN_BG, AN_TRANSP, 2u);
+        return;
+    }
+    if (ui->toast_ms > 0u) {
+        lmx_gfx_fill_rect(g, 0u, 220u, LMX_UI_W, 20u, AN_YEL);
+        lmx_gfx_draw_text(g, 8u, 226u, ui->toast, AN_BG, AN_TRANSP, 1u);
+        return;
+    }
+    lmx_gfx_fill_rect(g, 0u, 220u, LMX_UI_W, 20u, AN_PANEL);
+    lmx_gfx_fill_rect(g, 0u, 219u, LMX_UI_W, 1u, AN_GRID);
+    char sb[4], line[44];
+    fmt_slot(sb, eng->bank.active_slot);
+    snprintf(line, sizeof(line), "%s %s S%02u/%02u  REC:GEN  EDIT:HELP",
+             eng->playing ? "PLAY" : "STOP", sb,
+             (unsigned)(eng->step + 1u), (unsigned)lmx_track_length_steps(&eng->live));
+    lmx_gfx_draw_text(g, 6u, 226u, line, eng->playing ? AN_GRN : AN_CYN, AN_TRANSP, 1u);
+}
+
+static void draw_fxanim_overlay(lmx_ui_t *ui)
+{
+    if (ui->fxanim == LMX_FXANIM_NONE || ui->fxanim_ms == 0u) return;
+    lmx_gfx_t *g = &ui->gfx;
+    uint32_t f = (ui->anim_ms / 60u) & 7u;
+
+    /* Compact vibrant badge at top-center over the center view without stalling audio */
+    lmx_gfx_fill_rect(g, 42u, 82u, 156u, 52u, AN_BG);
+    uint16_t col = (ui->fxanim == LMX_FXANIM_ALTER_M) ? AN_MAG
+                 : ((ui->fxanim == LMX_FXANIM_ALTER_R) ? AN_CYN
+                 : ((ui->fxanim == LMX_FXANIM_SLOTMACH) ? AN_GRN : AN_YEL));
+    lmx_gfx_draw_rect(g, 42u, 82u, 156u, 52u, col);
+    lmx_gfx_draw_rect(g, 44u, 84u, 152u, 48u, AN_WHT);
+
+    if (ui->fxanim == LMX_FXANIM_DICE) {
+        lmx_gfx_draw_text(g, 56u, 92u, "ROLLING ACID!", AN_YEL, AN_TRANSP, 1u);
+        for (int i = 0; i < 3; ++i) {
+            uint16_t dx = (uint16_t)(72u + i * 32u);
+            lmx_gfx_draw_rect(g, dx, 108u, 18u, 18u, AN_WHT);
+            lmx_gfx_fill_circle(g, (int)dx + 5 + (int)((f + i) & 3u) * 2, 117, 2, AN_MAG);
+        }
+    } else if (ui->fxanim == LMX_FXANIM_SLOTMACH) {
+        lmx_gfx_draw_text(g, 56u, 92u, "777 RANDOM ALL!", AN_GRN, AN_TRANSP, 1u);
+        char spin[16];
+        snprintf(spin, sizeof(spin), "[ %u | %u | %u ]", (unsigned)((f * 3u + 1u) % 9u),
+                 (unsigned)((f * 5u + 2u) % 9u), (unsigned)((f * 7u + 3u) % 9u));
+        lmx_gfx_draw_text(g, 66u, 110u, spin, AN_YEL, AN_TRANSP, 1u);
+    } else if (ui->fxanim == LMX_FXANIM_DRUM) {
+        lmx_gfx_draw_text(g, 58u, 92u, "NEW RHYTHM GROOVE", AN_CYN, AN_TRANSP, 1u);
+        for (int i = 0; i < 8; ++i) {
+            uint16_t h = (uint16_t)(6u + (((f + (uint32_t)i * 3u) & 3u) * 4u));
+            lmx_gfx_fill_rect(g, (uint16_t)(64u + i * 14u), (uint16_t)(126u - h), 10u, h, AN_GRN);
+        }
+    } else if (ui->fxanim == LMX_FXANIM_NOTES) {
+        lmx_gfx_draw_text(g, 62u, 92u, "ACID NOTE RAIN!", AN_MAG, AN_TRANSP, 1u);
+        for (int i = 0; i < 6; ++i) {
+            uint16_t ny = (uint16_t)(106u + (((f + (uint32_t)i * 2u) % 4u) * 5u));
+            lmx_gfx_fill_circle(g, 64 + i * 22, (int)ny, 3, AN_YEL);
+        }
+    } else if (ui->fxanim == LMX_FXANIM_ALTER_M || ui->fxanim == LMX_FXANIM_ALTER_R) {
+        bool mel = (ui->fxanim == LMX_FXANIM_ALTER_M);
+        lmx_gfx_draw_text(g, 54u, 92u, mel ? "MELODY MUTATE" : "RHYTHM MUTATE", col, AN_TRANSP, 1u);
+        for (uint8_t lv = 0u; lv < 4u; ++lv) {
+            uint16_t bx = (uint16_t)(62u + lv * 30u);
+            bool lit = (lv < ui->fxanim_level);
+            lmx_gfx_fill_rect(g, bx, 108u, 22u, 16u, lit ? col : AN_GRID);
+        }
+    } else if (ui->fxanim == LMX_FXANIM_TAPESAVE) {
+        lmx_gfx_draw_text(g, 68u, 104u, "FLASH SAVED!", AN_GRN, AN_TRANSP, 1u);
+    }
+}
+
+static void render_splash(lmx_ui_t *ui)
+{
+    lmx_gfx_t *g = &ui->gfx;
+    lmx_gfx_fill_rect(g, 0u, 0u, LMX_UI_W, LMX_UI_H, AN_BG);
+
+    /* Animated bouncing Acid Blob drop + neon pixel confetti */
+    uint32_t t = ui->splash_ms;
+    int drop_y = (t < 450u) ? (20 + (int)((t * 76u) / 450u)) : 96;
+    if (t >= 450u && t < 750u) drop_y -= (int)((750u - t) / 14u);
+
+    /* Confetti burst */
+    static const uint16_t ccols[4] = { AN_YEL, AN_GRN, AN_MAG, AN_CYN };
+    for (int i = 0; i < 18; ++i) {
+        int px = 12 + ((i * 53 + (int)(t / 6u)) % 216);
+        int py = 12 + ((i * 37 + (int)(t / 5u)) % 216);
+        lmx_gfx_fill_rect(g, (uint16_t)px, (uint16_t)py, 4u, 4u, ccols[i & 3]);
+    }
+
+    lmx_gfx_acid_blob(g, 120, drop_y, 34, 0.85f, 0.80f, 0.8f, 0.0f, 0.0f, 132u, 0.65f, 0.70f, t);
+
+    /* Neon Title Reveal */
+    lmx_gfx_draw_text(g, 42u, 154u, "LEADMATRIX", AN_YEL, AN_TRANSP, 3u);
+    lmx_gfx_draw_text(g, 30u, 188u, "DYNAMIC SOLO LEAD GENERATOR", AN_GRN, AN_TRANSP, 1u);
+    lmx_gfx_draw_text(g, 44u, 204u, "PROJETO PRIMATA // V1.0", AN_MAG, AN_TRANSP, 1u);
+}
+
+static void render_play(lmx_ui_t *ui, const lmx_engine_t *eng)
+{
+    lmx_gfx_t *g = &ui->gfx;
+    uint16_t bg = (ui->beat1_flash_ms > 0u) ? 0x1884u : AN_BG;
+    lmx_gfx_fill_rect(g, 0u, 0u, LMX_UI_W, LMX_UI_H, bg);
+    draw_header(g, eng, "LEAD SOLO LIVE", AN_GRN);
+
+    /* Top 6-Knob TB-303 HUD Strip (TUNE, CUT, RES, ENV, DEC, ACC) */
+    lmx_gfx_fill_rect(g, 4u, 23u, 232u, 28u, AN_PANEL);
+    lmx_gfx_draw_rect(g, 4u, 23u, 232u, 28u, AN_GRID);
+    static const lmx_acid_param_t k6[6] = { AP_TUNE, AP_CUTOFF, AP_RESO, AP_ENVMOD, AP_DECAY, AP_ACCENT };
+    static const char *const k6l[6] = { "TUN", "CUT", "RES", "ENV", "DEC", "BIT" };
+    static const uint16_t k6c[6] = { AN_CYN, AN_YEL, AN_GRN, AN_MAG, AN_ORG, AN_RED };
+    for (int i = 0; i < 6; ++i) {
+        uint16_t bx = (uint16_t)(8u + i * 38u);
+        uint8_t pct = param_pct(&eng->live, k6[i]);
+        lmx_gfx_draw_text(g, bx, 26u, k6l[i], AN_WHT, AN_TRANSP, 1u);
+        lmx_gfx_fill_rect(g, bx, 36u, 32u, 6u, AN_BG);
+        lmx_gfx_fill_rect(g, bx, 36u, (uint16_t)((pct * 32u) / 100u), 6u, k6c[i]);
+        char vb[8]; snprintf(vb, sizeof(vb), "%d", (int)eng->live.p[k6[i]]);
+        lmx_gfx_draw_text(g, bx, 43u, vb, k6c[i], AN_TRANSP, 1u);
+    }
+
+    /* Centerpiece: 16-LED Orbiting Step Ring around Reactive ACID BLOB Mascot! */
+    const uint8_t len = lmx_track_length_steps(&eng->live);
+    uint8_t page_base = (uint8_t)((eng->step / 16u) * 16u);
+    static const int8_t rx[16] = {  0,  25,  46,  60,  64,  60,  46,  25,   0, -25, -46, -60, -64, -60, -46, -25 };
+    static const int8_t ry[16] = { -58, -54, -41, -22,   0,  22,  41,  54,  58,  54,  41,  22,   0, -22, -41, -54 };
+    for (uint8_t i = 0u; i < 16u; ++i) {
+        uint8_t si = (uint8_t)(page_base + i);
+        if (si >= len) break;
+        int lx = 120 + (int)rx[i];
+        int ly = 114 + (int)ry[i];
+        const lmx_step_t *st = &eng->live.steps[si];
+        bool cur = eng->playing && (eng->step == si);
+        uint16_t lc = AN_GRID;
+        if (cur)                             lc = AN_WHT;
+        else if (st->r_flags & LMX_RF_ACCENT) lc = AN_MAG;
+        else if (st->m_flags & LMX_MF_SLIDE)  lc = AN_CYN;
+        else if (st->r_flags & LMX_RF_ON)     lc = AN_GRN;
+        lmx_gfx_fill_circle(g, lx, ly, cur ? 6 : 4, lc);
+    }
+
+    float dist_n  = (float)eng->live.p[AP_DIST] * 0.01f;
+    float cmplx_n = (float)eng->live.p[AP_COMPLEXITY] * 0.01f;
+    float weight_n = lmx_clampf(eng->voice.peak * 0.65f + (float)eng->live.p[AP_WARM] * 0.0025f + dist_n * 0.25f, 0.0f, 1.0f);
+    uint8_t bpm = (uint8_t)lmx_clampi(eng->live.p[AP_BPM], 60, 200);
+    lmx_gfx_acid_blob(g, 120, 114, 30,
+                      eng->voice.ui_cutoff_norm, eng->voice.ui_reso_norm,
+                      eng->voice.ui_accent_flash, eng->voice.ui_slide_amt,
+                      dist_n, bpm, cmplx_n, weight_n, ui->anim_ms);
+
+    /* Colorful Live Squelch Oscilloscope (y=178..214) */
+    lmx_gfx_fill_rect(g, 6u, 178u, 228u, 36u, AN_PANEL);
+    lmx_gfx_draw_rect(g, 6u, 178u, 228u, 36u, AN_YEL);
+    uint32_t r0 = eng->voice.scope_w;
+    int py = 196;
+    for (uint32_t x = 0u; x < 220u; x += 2u) {
+        uint32_t idx = (r0 + (x * LMX_SCOPE_LEN) / 220u) % LMX_SCOPE_LEN;
+        int y = 196 - ((int)eng->voice.scope[idx] * 15) / 127;
+        if (y < 180) y = 180;
+        if (y > 211) y = 211;
+        uint16_t wc = (eng->voice.ui_accent_flash > 0.3f) ? AN_MAG : ((x & 8u) ? AN_GRN : AN_YEL);
+        if (x > 0u) lmx_gfx_draw_line(g, (int)(10u + x - 2u), py, (int)(10u + x), y, wc);
+        py = y;
+    }
+
+    draw_fxanim_overlay(ui);
+    draw_footer_or_toast(ui, eng);
+}
+
+static void render_params(lmx_ui_t *ui, const lmx_engine_t *eng)
+{
+    lmx_gfx_t *g = &ui->gfx;
+    lmx_gfx_fill_rect(g, 0u, 0u, LMX_UI_W, LMX_UI_H, AN_BG);
+    uint8_t pg = ui->param_page % PG_COUNT;
+    uint16_t col = k_page_cols[pg];
+    draw_header(g, eng, eng->playing ? "EDIT (LIVE)" : "LEADMATRIX", col);
+
+    /* 5 Color Neon Page Tabs */
+    for (uint8_t i = 0u; i < PG_COUNT; ++i) {
+        uint16_t tx = (uint16_t)(4u + i * 47u);
+        bool sel = (i == pg);
+        lmx_gfx_fill_rect(g, tx, 23u, 45u, 15u, sel ? k_page_cols[i] : AN_PANEL);
+        lmx_gfx_draw_rect(g, tx, 23u, 45u, 15u, k_page_cols[i]);
+        char lbl[5]; snprintf(lbl, sizeof(lbl), "%.4s", k_page_names[i]);
+        lmx_gfx_draw_text(g, (uint16_t)(tx + 10u), 27u, lbl, sel ? AN_BG : k_page_cols[i], AN_TRANSP, 1u);
+    }
+
+    /* Animated Mini-Visual Strip (y=42..72) showing page-specific live preview! */
+    lmx_gfx_fill_rect(g, 6u, 42u, 228u, 28u, AN_PANEL);
+    lmx_gfx_draw_rect(g, 6u, 42u, 228u, 28u, col);
+    char banner[36];
+    snprintf(banner, sizeof(banner), "%s  TUNE:%+d ACC:%d%%",
+             k_page_names[pg], (int)eng->live.p[AP_TUNE], (int)eng->live.p[AP_ACCENT]);
+    lmx_gfx_draw_text(g, 12u, 47u, banner, col, AN_TRANSP, 1u);
+
+    /* Compact pattern preview dots along bottom of mini strip (highlights playing step live!) */
+    uint8_t len = lmx_track_length_steps(&eng->live);
+    for (uint8_t s = 0u; s < 32u && s < len; ++s) {
+        const lmx_step_t *st = &eng->live.steps[s];
+        uint16_t dx = (uint16_t)(12u + s * 6u);
+        bool is_play = eng->playing && ((eng->step % 32u) == s);
+        uint16_t dc = is_play ? AN_WHT
+                    : (!(st->r_flags & LMX_RF_ON) ? AN_GRID
+                    : ((st->r_flags & LMX_RF_ACCENT) ? AN_MAG
+                    : ((st->m_flags & LMX_MF_SLIDE) ? AN_CYN : AN_GRN)));
+        lmx_gfx_fill_rect(g, dx, 60u, 4u, 6u, dc);
+    }
+
+    /* 2x2 Large Neon Knobs (K1..K4) */
+    const lmx_acid_param_t *map = k_page_map[pg];
+    static const int kx[4] = { 62, 178, 62, 178 };
+    static const int ky[4] = { 108, 108, 178, 178 };
+    for (int k = 0; k < 4; ++k) {
+        char vb[12]; fmt_val(&eng->live, map[k], vb, sizeof(vb));
+        lmx_gfx_acid_knob(g, kx[k], ky[k], 17, param_pct(&eng->live, map[k]), col,
+                          lmx_param_info[map[k]].name, vb);
+    }
+
+    draw_fxanim_overlay(ui);
+    draw_footer_or_toast(ui, eng);
+}
+
+static void render_slots(lmx_ui_t *ui, const lmx_engine_t *eng)
+{
+    lmx_gfx_t *g = &ui->gfx;
+    lmx_gfx_fill_rect(g, 0u, 0u, LMX_UI_W, LMX_UI_H, AN_BG);
+    draw_header(g, eng, ui->slot_mode_load ? "LOAD ACID TAPE" : "SAVE ACID TAPE",
+                ui->slot_mode_load ? AN_CYN : AN_YEL);
+
+    static const uint16_t bcols[4] = { AN_YEL, AN_GRN, AN_MAG, AN_CYN };
+    for (uint8_t r = 0u; r < 4u; ++r) {
+        for (uint8_t c = 0u; c < 8u; ++c) {
+            uint8_t s = (uint8_t)(r * 8u + c);
+            uint16_t x = (uint16_t)(6u + c * 29u);
+            uint16_t y = (uint16_t)(26u + r * 36u);
+            bool sel = (ui->slot_cursor == s);
+            if (sel && ((ui->anim_ms / 150u) & 1u)) y -= 2u;
+            char lb[4]; fmt_slot(lb, s);
+            lmx_gfx_acid_cassette(g, x, y, 26u, 30u, lb,
+                                  eng->bank.slots[s].used != 0u, sel,
+                                  eng->bank.active_slot == s, bcols[r]);
+        }
+    }
+
+    /* Slot mini-preview & instructions */
+    const lmx_track_t *sel_t = &eng->bank.slots[ui->slot_cursor % LMX_SLOTS];
+    lmx_gfx_fill_rect(g, 6u, 174u, 228u, 42u, AN_PANEL);
+    lmx_gfx_draw_rect(g, 6u, 174u, 228u, 42u, AN_YEL);
+    char lb[4], info[40];
+    fmt_slot(lb, ui->slot_cursor);
+    if (sel_t->used) {
+        snprintf(info, sizeof(info), "SLOT %s: %s %s %d BPM",
+                 lb, lmx_scale_name(sel_t->scale), k_note_names[sel_t->root % 12u], (int)sel_t->p[AP_BPM]);
+    } else {
+        snprintf(info, sizeof(info), "SLOT %s: [EMPTY CASSETTE]", lb);
+    }
+    lmx_gfx_draw_text(g, 12u, 180u, info, AN_WHT, AN_TRANSP, 1u);
+    lmx_gfx_draw_text(g, 12u, 198u, "SEL:PICK SAVE:MODE OCT+:OK -:NO", AN_GRN, AN_TRANSP, 1u);
+    draw_footer_or_toast(ui, eng);
+}
+
+static void render_help(lmx_ui_t *ui, const lmx_engine_t *eng)
+{
+    lmx_gfx_t *g = &ui->gfx;
+    lmx_gfx_fill_rect(g, 0u, 0u, LMX_UI_W, LMX_UI_H, AN_BG);
+    char hdr[24];
+    snprintf(hdr, sizeof(hdr), "FM-1 MAP & HELP %u/3", (unsigned)(ui->help_page + 1u));
+    draw_header(g, eng, hdr, AN_CYN);
+
+    lmx_gfx_acid_help_board(g, ui->anim_ms);
+
+    /* Legend & Detailed Explanation Box (y=146..218) */
+    lmx_gfx_fill_rect(g, 6u, 146u, 228u, 70u, AN_PANEL2);
+    lmx_gfx_draw_rect(g, 6u, 146u, 228u, 70u, AN_CYN);
+
+    if (ui->help_page == 0u) {
+        lmx_gfx_draw_text(g, 12u, 152u, "OCT+:PLAY  OCT-:STOP  PLAY:UNDO", AN_GRN, AN_TRANSP, 1u);
+        lmx_gfx_draw_text(g, 12u, 166u, "REC TAP: NEW TRACK (YOUR PARAMS)", AN_YEL, AN_TRANSP, 1u);
+        lmx_gfx_draw_text(g, 12u, 180u, "REC HOLD: RANDOMIZE ALL + TRACK", AN_YEL, AN_TRANSP, 1u);
+        lmx_gfx_draw_text(g, 12u, 194u, "GLO TAP:NEW RHYTHM HOLD:NEW NOTE", AN_CYN, AN_TRANSP, 1u);
+    } else if (ui->help_page == 1u) {
+        lmx_gfx_draw_text(g, 12u, 152u, "MUTATE MELODY (WEAK -> STRONG):", AN_MAG, AN_TRANSP, 1u);
+        lmx_gfx_draw_text(g, 12u, 164u, " FX(1)  SEL(2)  ENV(3)  LFO(4)", AN_WHT, AN_TRANSP, 1u);
+        lmx_gfx_draw_text(g, 12u, 178u, "MUTATE RHYTHM (WEAK -> STRONG):", AN_CYN, AN_TRANSP, 1u);
+        lmx_gfx_draw_text(g, 12u, 190u, " HOME(1) SAVE(2) ARP(3) SEQ(4)", AN_WHT, AN_TRANSP, 1u);
+    } else {
+        lmx_gfx_draw_text(g, 12u, 152u, "SUN SCREEN K1..4: CUT/RES/EV/DC", AN_YEL, AN_TRANSP, 1u);
+        lmx_gfx_draw_text(g, 12u, 166u, "SELECT: CYCLE SUN <-> 5 PAGES!", AN_CYN, AN_TRANSP, 1u);
+        lmx_gfx_draw_text(g, 12u, 180u, "PRS:TUNING ALG:ACCENT SAVE:SLOT", AN_ORG, AN_TRANSP, 1u);
+        lmx_gfx_draw_text(g, 12u, 194u, "KEYS: CHOP FX + NOTE DISPLAY!", AN_GRN, AN_TRANSP, 1u);
+    }
+    lmx_gfx_draw_text(g, 12u, 206u, "SELECT:NEXT PAGE   EDIT:EXIT", AN_DIM, AN_TRANSP, 1u);
+    draw_footer_or_toast(ui, eng);
+}
+
+static void render_screensaver(lmx_ui_t *ui)
+{
+    lmx_gfx_t *g = &ui->gfx;
+    lmx_gfx_fill_rect(g, 0u, 0u, LMX_UI_W, LMX_UI_H, AN_BG);
+    /* Retro synthwave acid perspective grid */
+    for (int y = 136; y < 240; y += 12) {
+        lmx_gfx_fill_rect(g, 0u, (uint16_t)y, LMX_UI_W, 1u, AN_MAG);
+    }
+    int shift = (int)((ui->anim_ms / 40u) % 24u);
+    for (int i = -6; i <= 6; ++i) {
+        lmx_gfx_draw_line(g, 120 + i * 10, 136, 120 + i * 36 + shift - 12, 239, AN_CYN);
+    }
+    int fx = 120 + (int)(lmx_sin_phase((float)(ui->anim_ms % 3200u) / 3200.0f) * 56.0f);
+    int fy = 78  + (int)(lmx_sin_phase((float)(ui->anim_ms % 1900u) / 1900.0f) * 18.0f);
+    lmx_gfx_acid_blob(g, fx, fy, 26, 0.55f, 0.72f, 0.2f, 0.0f, 0.0f, 128u, 0.6f, 0.5f, ui->anim_ms);
+    lmx_gfx_draw_text(g, 66u, 218u, "LEADMATRIX 303", AN_YEL, AN_BG, 1u);
+}
+
+void lmx_ui_render(lmx_ui_t *ui, const lmx_engine_t *eng)
+{
+    if (!ui || !eng || !ui->gfx.fb) return;
+    if (!ui->needs_redraw) return;
+    ui->needs_redraw = false;
+
+    switch (ui->screen) {
+    case LMX_SCR_SPLASH:      render_splash(ui); break;
+    case LMX_SCR_PLAY:        render_play(ui, eng); break;
+    case LMX_SCR_PARAMS:      render_params(ui, eng); break;
+    case LMX_SCR_SLOTS:       render_slots(ui, eng); break;
+    case LMX_SCR_HELP:        render_help(ui, eng); break;
+    case LMX_SCR_SCREENSAVER: render_screensaver(ui); break;
+    default:                  render_params(ui, eng); break;
+    }
+}
+
+/* ==================== 41 PHYSICAL FM-1 LEDS (14 BUTTONS + 27 KEYS) ==================== */
+
+uint8_t lmx_ui_btn_led(const lmx_ui_t *ui, const lmx_engine_t *eng, uint16_t btn_id)
+{
+    if (!ui || !eng) return 0u;
+    bool blink = ((ui->anim_ms / 180u) & 1u) != 0u;
+    switch (btn_id) {
+    case LMX_BTN_OCT_PLUS:
+        if (!eng->playing) return 0u;
+        return ((eng->step & 3u) == 0u) ? 3u : 1u; /* Pulses green/amber with beat while playing */
+    case LMX_BTN_OCT_MINUS:
+        return eng->playing ? 0u : 2u;              /* Lit when stopped */
+
+    /* Melody alterers: subtle brightness gradient 1..1..2..3 left->right showing increasing strength! */
+    case LMX_BTN_FX:  return 1u;
+    case LMX_BTN_SEL: return 1u;
+    case LMX_BTN_ENV: return 2u;
+    case LMX_BTN_LFO: return 3u;
+
+    /* Rhythm alterers: brightness gradient left->right; SAVE blinks on flash commit */
+    case LMX_BTN_HOME: return 1u;
+    case LMX_BTN_SAVE: return (ui->save_led_ms > 0u) ? (blink ? 3u : 0u) : 1u;
+    case LMX_BTN_ARP:  return 2u;
+    case LMX_BTN_SEQ:  return 3u;
+
+    case LMX_BTN_EDIT: return (ui->screen == LMX_SCR_HELP) ? 3u : 1u;
+    case LMX_BTN_PLAY: return (eng->undo_count > 0u) ? 2u : 0u;
+    case LMX_BTN_GLO:  return (ui->fxanim == LMX_FXANIM_DRUM || ui->fxanim == LMX_FXANIM_NOTES) ? (blink ? 3u : 0u) : 2u;
+    case LMX_BTN_REC:  return (ui->fxanim == LMX_FXANIM_DICE || ui->fxanim == LMX_FXANIM_SLOTMACH) ? (blink ? 3u : 0u) : 2u;
+    default: return 0u;
+    }
+}
+
+uint8_t lmx_ui_key_led(const lmx_ui_t *ui, const lmx_engine_t *eng, uint16_t key_id)
+{
+    if (!ui || !eng || key_id >= 27u) return 0u;
+    /* Physically held CHOP key always shines bright */
+    if (eng->key_mask & (1u << key_id)) return 3u;
+    /* When playing, light the currently sounding pattern note folded into the central octave (keys 7..18 = C..B) */
+    if (eng->playing && eng->gate_open && eng->cur_midi > 0u) {
+        int note = (int)eng->cur_midi + (int)eng->live.p[AP_TUNE];
+        int pc = ((note % 12) + 12) % 12;
+        uint16_t center_key = (uint16_t)(7 + pc); /* 7..18 = central C..B octave on FM-1 */
+        if (key_id == center_key) return 3u;
+    }
+    return 0u;
+}
