@@ -60,6 +60,7 @@ void        lmx_track_init_default(lmx_track_t *t, uint32_t *rng);
 void lmx_gen_randomize_params(lmx_track_t *t, uint32_t *rng);
 void lmx_gen_full(lmx_track_t *t, uint32_t *rng);
 void lmx_gen_rhythm(lmx_track_t *t, uint32_t *rng);
+void lmx_gen_inspire(lmx_track_t *t, const lmx_track_t *user_src, uint32_t *rng);
 void lmx_gen_melody(lmx_track_t *t, uint32_t *rng);
 void lmx_alter_melody(lmx_track_t *t, uint8_t level_1_4, uint32_t *rng);
 void lmx_alter_rhythm(lmx_track_t *t, uint8_t level_1_4, uint32_t *rng);

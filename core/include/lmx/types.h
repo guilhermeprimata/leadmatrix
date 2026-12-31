@@ -115,4 +115,23 @@ typedef struct {
 
 extern const lmx_param_info_t lmx_param_info[AP_COUNT];
 
+
+/* Track Origin & Safe Live/Step/Arp Keyboard Recording Modes (v2) */
+#define LMX_ORIGIN_GEN      0u
+#define LMX_ORIGIN_USER     1u
+#define LMX_ORIGIN_INSPIRED 2u
+#define LMX_KBD_CHOP        0u
+#define LMX_KBD_PLAY        1u
+#define LMX_MF_RAW_MIDI     0x80u
+
+typedef enum {
+    LMX_PMODE_LIVE = 0,
+    LMX_PMODE_STEP,
+    LMX_PMODE_ARP_UP,
+    LMX_PMODE_ARP_DN,
+    LMX_PMODE_ARP_UD,
+    LMX_PMODE_ARP_RND,
+    LMX_PMODE_COUNT
+} lmx_play_mode_t;
+
 #endif

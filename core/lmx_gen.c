@@ -82,6 +82,7 @@ uint8_t lmx_track_length_steps(const lmx_track_t *t)
 
 uint8_t lmx_step_to_midi(const lmx_track_t *t, const lmx_step_t *st)
 {
+    if (st && (st->m_flags & LMX_MF_RAW_MIDI)) return (uint8_t)lmx_clampi((int)st->oct, 48, 92);
     uint8_t sc = t->scale % LMX_SC_COUNT;
     int deg = st->degree;
     int oct_wrap = 0;
@@ -122,6 +123,7 @@ void lmx_gen_randomize_params(lmx_track_t *t, uint32_t *rng)
 
 void lmx_gen_full(lmx_track_t *t, uint32_t *rng)
 {
+    if (t) t->reserved = LMX_ORIGIN_GEN;
     static const uint8_t k_roots[8] = { 57u, 59u, 60u, 62u, 64u, 65u, 67u, 69u }; /* A3..A4 */
     t->root  = k_roots[lmx_rng_range(rng, 8u)];
     t->scale = (uint8_t)lmx_rng_range(rng, LMX_SC_COUNT);
@@ -248,4 +250,79 @@ void lmx_track_init_default(lmx_track_t *t, uint32_t *rng)
     t->root  = 60u; /* C4 */
     t->scale = LMX_SC_MINOR;
     lmx_gen_full(t, rng);
+}
+
+
+/* Musical INSPIRE / POLISH: extracts dominant scale & anchors from user recording,
+ * preserves ~70% of user's notes & pocket, and elevates slides, accents, passing tones & turnaround! */
+void lmx_gen_inspire(lmx_track_t *t, const lmx_track_t *user_src, uint32_t *rng)
+{
+    if (!t || !user_src || !rng) return;
+    *t = *user_src;
+    uint8_t len = lmx_track_length_steps(t);
+    static const uint8_t k_insp_sc[4][7] = {
+        { 0u, 2u, 3u, 5u, 7u, 8u, 10u }, /* Minor */
+        { 0u, 2u, 3u, 5u, 7u, 9u, 10u }, /* Dorian */
+        { 0u, 1u, 3u, 5u, 7u, 8u, 10u }, /* Phrygian */
+        { 0u, 2u, 4u, 5u, 7u, 9u, 11u }  /* Major */
+    };
+    uint8_t pc[12];
+    memset(pc, 0, sizeof(pc));
+    uint8_t first_m = 53u, active = 0u;
+    bool got = false;
+    for (uint8_t s = 0u; s < len; ++s) {
+        if (!(user_src->steps[s].r_flags & LMX_RF_ON)) continue;
+        uint8_t m = lmx_step_to_midi(user_src, &user_src->steps[s]);
+        if (!got) { first_m = m; got = true; }
+        pc[m % 12u]++;
+        active++;
+    }
+    if (active == 0u) {
+        lmx_gen_full(t, rng);
+        t->reserved = LMX_ORIGIN_INSPIRED;
+        return;
+    }
+    uint8_t rpc = first_m % 12u, best_sc = 0u;
+    int best_s = -1;
+    for (uint8_t sc = 0u; sc < 4u; ++sc) {
+        int score = 0;
+        for (uint8_t d = 0u; d < 7u; ++d) score += pc[(rpc + k_insp_sc[sc][d]) % 12u];
+        if (score > best_s) { best_s = score; best_sc = sc; }
+    }
+    uint8_t last_m = first_m;
+    for (uint8_t s = 0u; s < len; ++s) {
+        lmx_step_t *st = &t->steps[s];
+        bool on = (st->r_flags & LMX_RF_ON) != 0u;
+        bool anchor = ((s & 3u) == 0u) || ((st->r_flags & LMX_RF_ACCENT) != 0u);
+        if (on) {
+            last_m = lmx_step_to_midi(t, st);
+            if (anchor || lmx_rng_range(rng, 100u) < 72u) {
+                if (anchor && lmx_rng_range(rng, 100u) < 55u) st->r_flags |= LMX_RF_ACCENT;
+                if (lmx_rng_range(rng, 100u) < 28u && (t->steps[(s + 1u) % len].r_flags & LMX_RF_ON)) {
+                    st->m_flags |= LMX_MF_SLIDE;
+                }
+            } else {
+                int deg_pick = (int)lmx_rng_range(rng, 7u);
+                int near = (int)((53u / 12u) * 12u + rpc + k_insp_sc[best_sc][deg_pick]);
+                while (near < (int)last_m - 6) near += 12;
+                while (near > (int)last_m + 6) near -= 12;
+                st->oct     = (int8_t)lmx_clampi(near, 48, 92);
+                st->m_flags = (uint8_t)((st->m_flags & ~LMX_MF_SLIDE) | LMX_MF_RAW_MIDI);
+            }
+        } else {
+            bool bar_end = (len >= 16u) && (s >= len - 2u);
+            uint32_t add_p = bar_end ? 52u : ((active < len / 4u) ? 26u : 12u);
+            if (lmx_rng_range(rng, 100u) < add_p) {
+                uint8_t di = bar_end ? 4u : (uint8_t)lmx_rng_range(rng, 7u);
+                int near = (int)((53u / 12u) * 12u + rpc + k_insp_sc[best_sc][di]);
+                while (near < (int)last_m - 6) near += 12;
+                while (near > (int)last_m + 6) near -= 12;
+                st->r_flags = LMX_RF_ON;
+                st->gate    = bar_end ? 75u : 55u;
+                st->oct     = (int8_t)lmx_clampi(near, 48, 92);
+                st->m_flags = LMX_MF_RAW_MIDI;
+            }
+        }
+    }
+    t->reserved = LMX_ORIGIN_INSPIRED;
 }

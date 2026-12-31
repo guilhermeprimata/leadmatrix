@@ -61,6 +61,8 @@ void lmx_engine_init(lmx_engine_t *eng, uint32_t sample_rate)
     eng->gate_off_at = LMX_NONE_U32;
     eng->chop_white = 255u;
     eng->chop_black = 255u;
+    eng->arp_rate = 1u;
+    eng->arp_dir  = 1;
 
     lmx_spsc_init(&eng->cmd_q);
     eng->bank.magic = LMX_MAGIC;
@@ -109,6 +111,11 @@ static void apply_track_op(lmx_engine_t *eng, uint8_t op, uint8_t arg, uint32_t 
     case LMX_OP_GEN_FULL_PARAMS: lmx_gen_full(&eng->live, &rng); break;
     case LMX_OP_GEN_FULL_RAND:   lmx_gen_randomize_params(&eng->live, &rng); lmx_gen_full(&eng->live, &rng); break;
     case LMX_OP_GEN_RHYTHM:      lmx_gen_rhythm(&eng->live, &rng); break;
+    case LMX_OP_GEN_INSPIRE: {
+        const lmx_track_t *src = eng->has_user_seed ? &eng->user_seed : &eng->live;
+        lmx_gen_inspire(&eng->live, src, &rng);
+        break;
+    }
     case LMX_OP_GEN_MELODY:      lmx_gen_melody(&eng->live, &rng); break;
     case LMX_OP_ALT_MELODY:      lmx_alter_melody(&eng->live, arg, &rng); break;
     case LMX_OP_ALT_RHYTHM:      lmx_alter_rhythm(&eng->live, arg, &rng); break;
@@ -227,6 +234,87 @@ static void queue_or_apply(lmx_engine_t *eng, uint8_t op, uint8_t arg, uint32_t 
     }
 }
 
+
+static void record_user_note(lmx_engine_t *eng, uint8_t step_idx, uint8_t midi, bool accent)
+{
+    uint8_t len = lmx_track_length_steps(&eng->live);
+    step_idx %= len;
+    if (eng->live.reserved != LMX_ORIGIN_USER) {
+        lmx_engine_push_undo(eng);
+        if (eng->rec_replace) {
+            for (uint8_t s = 0u; s < LMX_STEPS; ++s) eng->live.steps[s].r_flags = 0u;
+        }
+    }
+    lmx_step_t *st = &eng->live.steps[step_idx];
+    st->r_flags = (uint8_t)(LMX_RF_ON | (accent ? LMX_RF_ACCENT : 0u));
+    st->gate    = 80u;
+    st->oct     = (int8_t)lmx_clampi((int)midi, 48, 92);
+    st->degree  = 0;
+    st->m_flags = LMX_MF_RAW_MIDI;
+    eng->live.reserved = LMX_ORIGIN_USER;
+    eng->user_seed     = eng->live;
+    eng->has_user_seed = true;
+    eng->dirty_gen++;
+}
+
+static void handle_live_key(lmx_engine_t *eng, uint8_t key_id, bool pressed)
+{
+    if (!eng || key_id >= 27u) return;
+    uint8_t midi = (uint8_t)lmx_clampi(53 + (int)key_id + (int)eng->rec_oct * 12, 48, 92);
+    if (pressed) {
+        eng->cur_midi = midi;
+        if (eng->play_mode == LMX_PMODE_LIVE) {
+            lmx_303_note_on(&eng->voice, midi, false, false);
+            if (eng->rec_arm && eng->playing) {
+                uint8_t ts = eng->step;
+                if (eng->sample_in_step > eng->step_len / 2u) ts = (uint8_t)((ts + 1u) % lmx_track_length_steps(&eng->live));
+                record_user_note(eng, ts, midi, false);
+            }
+        } else if (eng->play_mode == LMX_PMODE_STEP) {
+            lmx_303_note_on(&eng->voice, midi, false, false);
+            record_user_note(eng, eng->step_cursor, midi, false);
+            eng->step_cursor = (uint8_t)((eng->step_cursor + 1u) % lmx_track_length_steps(&eng->live));
+        } else if ((eng->key_mask & ~(1u << key_id)) == 0u) {
+            eng->arp_sample_acc = 0u; eng->arp_idx = 0u; eng->arp_dir = 1;
+        }
+    } else if (eng->play_mode == LMX_PMODE_LIVE || eng->play_mode == LMX_PMODE_STEP) {
+        if (eng->key_mask == 0u) lmx_303_note_off(&eng->voice);
+    }
+}
+
+static void tick_arpeggiator(lmx_engine_t *eng, uint32_t sub)
+{
+    if (eng->kbd_mode != LMX_KBD_PLAY || eng->play_mode < LMX_PMODE_ARP_UP || eng->key_mask == 0u) return;
+    uint8_t notes[27], ncnt = 0u;
+    for (uint8_t k = 0u; k < 27u; ++k) if (eng->key_mask & (1u << k)) notes[ncnt++] = k;
+    if (ncnt == 0u) return;
+    static const float k_div[4] = { 2.0f, 4.0f, 6.0f, 8.0f };
+    float bpm = (float)lmx_clampi(eng->live.p[AP_BPM], 50, 200);
+    uint32_t period = (uint32_t)((float)eng->sr * 60.0f / (bpm * k_div[eng->arp_rate & 3u]));
+    if (period < 512u) period = 512u;
+    if (eng->arp_sample_acc == 0u) {
+        uint8_t pick = 0u;
+        if (eng->play_mode == LMX_PMODE_ARP_UP) { pick = eng->arp_idx % ncnt; eng->arp_idx = (uint8_t)((eng->arp_idx + 1u) % ncnt); }
+        else if (eng->play_mode == LMX_PMODE_ARP_DN) { pick = (uint8_t)((ncnt - 1u) - (eng->arp_idx % ncnt)); eng->arp_idx = (uint8_t)((eng->arp_idx + 1u) % ncnt); }
+        else if (eng->play_mode == LMX_PMODE_ARP_UD) {
+            if (eng->arp_idx >= ncnt) eng->arp_idx = (uint8_t)(ncnt - 1u);
+            pick = eng->arp_idx;
+            if (ncnt > 1u) {
+                int nxt = (int)eng->arp_idx + (int)eng->arp_dir;
+                if (nxt >= (int)ncnt) { nxt = (int)ncnt - 2; eng->arp_dir = -1; }
+                else if (nxt < 0) { nxt = 1; eng->arp_dir = 1; }
+                eng->arp_idx = (uint8_t)lmx_clampi(nxt, 0, (int)ncnt - 1);
+            }
+        } else pick = (uint8_t)lmx_rng_range(&eng->rng, ncnt);
+        uint8_t midi = (uint8_t)lmx_clampi(53 + (int)notes[pick] + (int)eng->rec_oct * 12, 48, 92);
+        eng->cur_midi = midi;
+        lmx_303_note_on(&eng->voice, midi, (pick == 0u), false);
+        if (eng->rec_arm && eng->playing) record_user_note(eng, eng->step, midi, (pick == 0u));
+    }
+    eng->arp_sample_acc += sub;
+    if (eng->arp_sample_acc >= period) eng->arp_sample_acc = 0u;
+}
+
 static void drain_commands(lmx_engine_t *eng)
 {
     lmx_msg_t msg;
@@ -243,6 +331,21 @@ static void drain_commands(lmx_engine_t *eng)
             break;
         case LMX_CMD_GEN_RHYTHM:
             queue_or_apply(eng, LMX_OP_GEN_RHYTHM, 0u, (uint32_t)msg.i32);
+            break;
+        case LMX_CMD_GEN_INSPIRE:
+            queue_or_apply(eng, LMX_OP_GEN_INSPIRE, 0u, (uint32_t)msg.i32);
+            break;
+        case LMX_CMD_LIVE_KEY:
+            handle_live_key(eng, msg.a, msg.b != 0u);
+            break;
+        case LMX_CMD_CLEAR_USER:
+            lmx_engine_push_undo(eng);
+            for (uint8_t s = 0u; s < LMX_STEPS; ++s) eng->live.steps[s].r_flags = 0u;
+            eng->live.reserved = LMX_ORIGIN_USER;
+            eng->user_seed     = eng->live;
+            eng->has_user_seed = true;
+            eng->step_cursor   = 0u;
+            eng->dirty_gen++;
             break;
         case LMX_CMD_GEN_MELODY:
             queue_or_apply(eng, LMX_OP_GEN_MELODY, 0u, (uint32_t)msg.i32);
@@ -296,6 +399,8 @@ void lmx_engine_process(lmx_engine_t *eng, float *out_lr, uint32_t frames)
     while (done < frames) {
         uint32_t sub = frames - done;
         if (sub > LMX_MAX_BLOCK) sub = LMX_MAX_BLOCK;
+
+        tick_arpeggiator(eng, sub);
 
         if (eng->playing) {
             if (!eng->fired && eng->sample_in_step == 0u) {
@@ -411,4 +516,18 @@ size_t lmx_engine_pop_midi_tx(lmx_engine_t *eng, uint8_t *dst, size_t max_len)
         eng->midi_tx_r = (uint8_t)((eng->midi_tx_r + 1u) & 31u);
     }
     return n;
+}
+
+bool lmx_engine_post_live_key(lmx_engine_t *eng, uint8_t key_id, bool pressed)
+{
+    if (!eng) return false;
+    lmx_msg_t m = { .type = LMX_CMD_LIVE_KEY, .a = key_id, .b = pressed ? 1u : 0u };
+    return lmx_spsc_push(&eng->cmd_q, &m);
+}
+
+bool lmx_engine_post_clear_user(lmx_engine_t *eng)
+{
+    if (!eng) return false;
+    lmx_msg_t m = { .type = LMX_CMD_CLEAR_USER };
+    return lmx_spsc_push(&eng->cmd_q, &m);
 }
